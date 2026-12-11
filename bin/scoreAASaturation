@@ -10,7 +10,7 @@ import pandas as pd
 import numpy as np
 import os
 import string
-import glob
+import pysam
 
 sys.path.append("/net/bbi/vol1/data/sge-analysis/lib/")
 import sge_util
@@ -275,16 +275,16 @@ def makeFunctionalClasses(args, scoredf, exclude_nonsense_coords):
     return scoredf
 
 
-def saveSNVCounts(args, df):
+def saveVariantCounts(args, df):
     df = df.rename(columns={'allele': 'alt'})
     countcols = [c for c in df.columns if c.startswith("D") and c[-2:] in ("R1", "R2", "R3")]
     outcols = ["chrom", "pos", "ref", "alt", "target", "snvlib_count"]
     outcols.extend(countcols)
     df = df[outcols]
-    outfile = args.outputsnvcounts
+    outfile = args.outputcounts
     df.to_csv(outfile, index=False, sep="\t")
     if args.verbose:
-        sys.stderr.write("INFO: wrote SNV counts to %s\n" % outfile)
+        sys.stderr.write("INFO: wrote variant counts to %s\n" % outfile)
     return
 
 
@@ -474,7 +474,7 @@ def runModelDups(row, days):
 
 
 def handleDups(args, countsdf, dupdf, dupid):
-    # dupid is one of "start" or "pos_id"
+    # dupid is one of "start" or "var_id"
     if args.verbose:
         sys.stderr.write("INFO: Collapsing scores of duplicated variants\n")
     filtdf = countsdf[countsdf[dupid].isin(dupdf[dupid])]
@@ -496,9 +496,9 @@ def handleDups(args, countsdf, dupdf, dupid):
     return tmpdf[[dupid, "dupscore", "dupse"]]
 
 
-def scoreSNVTarget(args, tdf, t):
+def scoreTarget(args, tdf, t):
     if args.verbose:
-        sys.stderr.write("INFO: Scoring SNVs in %s\n" % t)
+        sys.stderr.write("INFO: Scoring variants in %s\n" % t)
 
     days = args.daystrings
     tdf[['modelscore', 'modelse']] = tdf.apply(
@@ -508,11 +508,14 @@ def scoreSNVTarget(args, tdf, t):
         days=days
     )
     resdf = tdf[[
-        "target", "exon", "chrom", "pos", "allele", "ref", "pos_id", "modelscore", "modelse"
+        "target", "exon", 
+        "chrom", 
+        "pos", "ref", "alt", "var_id", 
+        "origAA", "AA_pos", "resultAA",
+        "modelscore", "modelse",
+        "oligo_name"
     ]]
     return resdf
-
-
 
 
 
@@ -583,7 +586,9 @@ def filterCounts(args, tdf, t, all_countcols, all_freqcols):
 
     freqcols = [col for col in all_freqcols if col[:3] in args.filterstrings] # and col.endswith("freq")]
     countcols = [col for col in all_countcols if col[:3] in args.filterstrings]# and not col.endswith("freq")]
-
+    print("freqcols:", freqcols)
+    print("countcols:", countcols)
+        
     minfreq = args.minfreq
     mincount = args.mincount
     cnd = (tdf["target"] == t)
@@ -603,7 +608,8 @@ def loadVariantCounts(args, targetfile, t):
         sys.stderr.write("INFO: working on target %s\n" % t)
 
     target = sge_target.Target(t, targetfile)
-    patternfiles = target.getPatternSampleList(args.countdir, include_neg=False)
+    patternfiles = target.getPatternSampleList(args.countsdir, include_neg=False)
+    print(patternfiles)
     libfile = patternfiles['D00'][0]
     df = pd.read_csv(
         libfile, 
@@ -686,6 +692,7 @@ def loadVariantCounts(args, targetfile, t):
     # parse the oligo names
     df[["origAA", "AA_pos", "resultAA"]] = df.apply(parseAA, axis=1, result_type="expand")
     ref_sequence = getUneditedSequence(target)    
+    df["chrom"] = target.chrom
     df[["pos", "ref", "alt"]] = df.apply(
         annotate,
         axis=1,
@@ -693,6 +700,7 @@ def loadVariantCounts(args, targetfile, t):
         args=(ref_sequence, target)
     )
     df = df[~df["pos"].isna()]
+    df["var_id"] = df["pos"].astype(str) + ":" + df["ref"] + ":" + df["alt"]
 
     # filter low counts/freqs
     # this looks like it doesn't need changes for AA sat
@@ -727,36 +735,19 @@ def main():
         '-c', '--countsdir', required=True,
         help='Load counts files from <countsdir>'
     )
-    parser.add_argument(
-        '--nodels',  required=False, default=False,
-        action="store_true", 
-        help="Do not score deletions (default=False)"
-    )
-    parser.add_argument(
-        '--nosnvs',  required=False, default=False,
-        action="store_true", 
-        help="Do not score SNVs (default=False)"
-    )
+
     parser.add_argument(
         '-o', '--outfile', required=True,
         help="Path to output TSV file of scores"
     )
     parser.add_argument(
-        '-C', '--outputsnvcounts', required=False, default="",
-        help="Path to output TSV file of per-target SNV counts for each replicate"
-    )
-    parser.add_argument(
-        '-D', '--outputdeletioncounts', required=False, default="",
-        help="Path to output TSV file of per-target deletion counts for each replicate"
+        '-C', '--outputcounts', required=False, default="",
+        help="Path to output TSV file of per-target counts for each replicate"
     )
     parser.add_argument(
         '-E', '--outputmodel', required=False, default="",
         help="Path to output TSV file of GMM component means, variances, and class thresholds"
     )    
-    parser.add_argument(
-        '-R', '--rnacountsdir', required=False,
-        help="Turn on RNA scoring and load counts from <rnacountsdir>"
-    )
     parser.add_argument(
         '-V', '--vepdir', required=False,
         help="Path to directory with VEP files"
@@ -822,20 +813,6 @@ def main():
     )
 
     args = parser.parse_args()
-    snv_mode = True
-    if args.nosnvs:
-        sys.stderr.write("INFO: Deactivating SNV scoring due to --nosnvs flag\n")
-        snv_mode = False
-
-    deletion_mode = True
-    if args.nodels:
-        sys.stderr.write("INFO: Deactivating deletion scoring due to --nodels flag\n")
-        deletion_mode = False
-    
-    if not snv_mode and not deletion_mode:
-        sys.stderr.write("ERROR: must score either deletions or SNVs, or both\n")
-        sys.exit(-99)
-
     # ------------------------------------------------------------
     # command-line argument management
     # ------------------------------------------------------------
@@ -930,139 +907,78 @@ def main():
 
 
     # ------------------------------------------------------------
-    # main SNV workflow starts here
+    # main workflow starts here
     # ------------------------------------------------------------
-    if snv_mode:
-        snvannotdf = getAnnots(args, vepdir, targetlist, targetfile)
-        snvcountsdf = pd.DataFrame()
-        snvscoredf = pd.DataFrame()
-        for t in targetlist:
-            try:
-                tdf = loadSNVCounts(args, targetfile, t)
-            except:
-                sys.stderr.write("WARN: couldn't load SNV counts for target %s, skipping\n" % t)
-                continue
-            snvcountsdf = pd.concat([snvcountsdf, tdf])
-            tscoresdf = scoreSNVTarget(args, tdf, t)
-            snvscoredf = pd.concat([snvscoredf, tscoresdf])
+    #annotdf = getAnnots(args, vepdir, targetlist, targetfile)
+    countsdf = pd.DataFrame()
+    scoredf = pd.DataFrame()
+    #for t in ["PIK3CA_X19"]:
+    for t in targetlist:
 
-        # combine multiple targets into one list
-        snvscoredf["all_targets"] = snvscoredf.groupby(
-            ["pos_id"]
-        )['target'].transform(
-            merge_target_names
-        )
+        try:
+            tdf = loadVariantCounts(args, targetfile, t)
+            ofile = "/net/bbi/vol1/data/sge-analysis/work/20261210.scoredev/sandbox/%s.counts.tsv" % t
+            tdf.to_csv(ofile, sep="\t", index=False)
+        except:
+            sys.stderr.write("WARN: couldn't load oligo counts for target %s, skipping\n" % t)
+            continue
+        countsdf = pd.concat([countsdf, tdf])
+        countsdf.to_csv("/net/bbi/vol1/data/sge-analysis/work/20261210.scoredev/sandbox/counts.tsv", sep="\t", index=False)
+        tscoresdf = scoreTarget(args, tdf, t)
+        scoredf = pd.concat([scoredf, tscoresdf])
 
-        # now done with individual SNV targets, so we need to collapse SNV dups
-        snvdupdf = snvscoredf[snvscoredf.duplicated("pos_id", keep=False) == True]
-        snvdupscoredf = handleDups(args, snvcountsdf, snvdupdf, "pos_id")
+    # combine multiple overlapping targets into one list
+    # TODO: figure out what var_id is
+    scoredf["all_targets"] = scoredf.groupby(
+        ["var_id"]
+    )['target'].transform(
+        merge_target_names
+    )
+    dupdf = scoredf[scoredf.duplicated("var_id", keep=False) == True]
+    dupscoredf = handleDups(args, countsdf, dupdf, "var_id")
 
-        snvscoredf = snvscoredf.merge(
-            snvdupscoredf[["pos_id", "dupscore", "dupse"]],
-            on="pos_id", 
-            how="outer"
-        ).drop_duplicates(
-            subset=["pos_id"]
-        )
-        # if there are scores from the duplicate workflow, use them.
-        # otherwise, use the regular scores
-        snvscoredf["score"] = snvscoredf["dupscore"]
-        snvscoredf["standard_error"] = snvscoredf["dupse"]
-        snvscoredf.loc[snvscoredf["score"].isna(), "score"] = snvscoredf["modelscore"]
-        snvscoredf.loc[snvscoredf["standard_error"].isna(), "standard_error"] = snvscoredf["modelse"]
-        # merge the scores with the variant annotations
-        snvscoredf = snvscoredf.merge(
-            snvannotdf[[
-                "pos_id", 
-                "start",
-                "end",
-                "Consequence",
-                "amino_acid_change",
-                "hgvs_p",
-                "hgvs_c",
-                "hgvs_g",
-                "CDS_position", 
-                "cDNA_position",
-                "warn_codon"
-            ]],
-            on="pos_id"
-        )
+    scoredf = scoredf.merge(
+        dupscoredf[["var_id", "dupscore", "dupse"]],
+        on="var_id",
+        how="outer",
+    ).drop_duplicates(
+        subset=["var_id"]
+    )
 
-
-        snvscoredf["variant_type"] = "snv"
-
-    else: # snv_mode is False
-        snvscoredf = pd.DataFrame()
-
-
-    # ------------------------------------------------------------
-    # main deletion workflow starts here
-    # ------------------------------------------------------------
-
-    if deletion_mode:
-        delannotdf = getAnnots(args, vepdir, targetlist, targetfile, type="del")
-        
-        delcountsdf = pd.DataFrame()
-        delscoredf = pd.DataFrame()
-        for t in targetlist:
-            try:
-                tdf = loadDeletionCounts(args, targetfile, t)
-            except:
-                sys.stderr.write("WARN: couldn't load deletion counts for target %s, skipping\n" % t)
-                continue
-            delcountsdf = pd.concat([delcountsdf, tdf])
-            tscoresdf = scoreDeletionTarget(args, tdf, t)
-            delscoredf = pd.concat([delscoredf, tscoresdf])
-
-        # combine multiple targets into one list
-        delscoredf["all_targets"] = delscoredf.groupby(
-            ["start"],
-        )['target'].transform(
-            merge_target_names
-        )
-
-        # now done with individual deletion targets, so we need to collapse dups
-        deldupdf = delscoredf[delscoredf.duplicated("start", keep=False) == True]
-        deldupscoredf = handleDups(args, delcountsdf, deldupdf, "start")
-        delscoredf = delscoredf.merge(
-            deldupscoredf[["start", "dupscore", "dupse"]],
-            on="start", 
-            how="outer"
-        ).drop_duplicates(
-            subset=["start"]
-        )
-        # if there are scores from the duplicate workflow, use them.
-        # otherwise, use the regular scores
-        delscoredf["score"] = delscoredf["dupscore"]
-        delscoredf["standard_error"] = delscoredf["dupse"]
-        delscoredf.loc[delscoredf["score"].isna(), "score"] = delscoredf["modelscore"]
-        delscoredf.loc[delscoredf["standard_error"].isna(), "standard_error"] = delscoredf["modelse"]
-
-        # now merge with the annotations
-        delscoredf = delscoredf.merge(
-            delannotdf[[
-                "pos", "ref", "allele", 
-                "pos_id", "start", "end",
-                "Consequence",
-                "amino_acid_change",
-                "hgvs_p",
-                "hgvs_c",
-                "hgvs_g",
-                "CDS_position",
-                "cDNA_position",
-                "warn_codon"
-            ]],
-            on=["start", "end"]
-        )
-        delscoredf["variant_type"] = "deletion"
-
-    else: # deletion_mode is False
-        delscoredf = pd.DataFrame()
-
-    # concatenate the scores and annots into one big df
-    scoredf = pd.concat([snvscoredf, delscoredf])
+    # if we have scores from the duplicate collapse, use those
+    # otherwise just use the single-target scores
+    scoredf["score"] = scoredf["dupscore"]
+    scoredf["standard_error"] = scoredf["dupse"]
+    scoredf.loc[scoredf["score"].isna(), "score"] = scoredf["modelscore"]
+    scoredf.loc[scoredf["standard_error"].isna(), "standard_error"] = scoredf["modelse"]
+    # add the confidence intervals
     scoredf["95_ci_upper"] = scoredf["score"] + (1.96 * scoredf["standard_error"])
     scoredf["95_ci_lower"] = scoredf["score"] - (1.96 * scoredf["standard_error"])
+
+    # for debugging: dump the scores
+    # TODO delete 
+    scoredf.to_csv("/net/bbi/vol1/data/sge-analysis/work/20261210.scoredev/sandbox/testscores.tsv", 
+                   sep="\t", index=False)
+    sys.exit(0)
+    # now merge with variant annotations
+    scoredf = scoredf.merge(
+        annotdf[[
+            "var_id", 
+            "start", 
+            "end", 
+            "Consequence",
+            "amino_acid_change",
+            "hgvs_p", 
+            "hgvs_c",
+            "hgvs_g",
+            "CDS_position", 
+            "cDNA_position",
+            "warn_codon"
+        ]],
+        on="var_id"
+    )
+    # TODO set scoredf["variant_type"]
+
     scoredf["simplified_consequence"] = scoredf["Consequence"].apply(
         sge_util.get_simplified_consequence,
         ensemblfile=args.ensemblfile
@@ -1078,12 +994,8 @@ def main():
     scoredf["variant_qc_flag"] = "PASS"
     scoredf.loc[scoredf["warn_codon"] == "WARN", "variant_qc_flag"] = "WARN"
 
-    if args.outputsnvcounts and snv_mode:
-        saveSNVCounts(args, snvcountsdf)
-
-    if args.outputdeletioncounts and deletion_mode:
-        saveDeletionCounts(args, delcountsdf)
-        
+    if args.outputcounts:
+        saveVariantCounts(args, countsdf)
 
     # ------------------------------------------------------------
     # create functional classes if we have enough variants
@@ -1135,55 +1047,6 @@ def main():
     if not args.warn:
         sys.stderr.write("INFO: removing variants with WARN QC flag\n")
         scoredf = scoredf[scoredf["variant_qc_flag"] != "WARN"]
-
-    # now check if we are scoring RNA as well
-    if args.rnacountsdir:
-        if args.rnacountsdir.endswith("/"):
-            args.rnacountsdir = args.rnacountsdir[:-1]
-        sys.stderr.write("INFO: proceeding to scoring RNA variants\n")
-        rnacountsdf = pd.DataFrame()
-        for t in targetlist:
-            try:
-                tdf = loadRNACounts(args, targetfile, t)
-            except:
-                sys.stderr.write("WARN: couldn't load RNA counts for target %s, skipping\n" % t)
-                continue
-            rnacountsdf = pd.concat([rnacountsdf, tdf])
-        rnacountsdf = rnacountsdf.rename(columns={'allele': 'alt'})
-        rnascoredf = scoreRNAVariants(args, rnacountsdf, snvcountsdf)
-        
-        sys.stderr.write("INFO: finished scoring %d RNA variants\n" % rnascoredf.shape[0])
-        sys.stderr.write("INFO: starting collapsing of duplicated RNA variants\n")
-
-        # now dedup
-        dupdf = rnascoredf[rnascoredf.duplicated(["chrom", "pos", "alt"], keep=False) == True]
-        dupscoredf = dupdf.groupby(["chrom", "pos", "alt"])["RNA_DNA_ratio_log2"].median(    
-        ).reset_index(
-        ).rename(
-            columns={'RNA_DNA_ratio_log2': 'RNA_dup_score'}
-        )
-        rnascoredf = rnascoredf.merge(
-            dupscoredf,
-            on=["chrom", "pos", "alt"],
-            how="outer"
-        ).drop_duplicates(
-            subset=["chrom", "pos", "alt"]
-        )
-        rnascoredf["RNA_score"] = rnascoredf["RNA_dup_score"]
-        rnascoredf.loc[rnascoredf["RNA_score"].isna(), "RNA_score"] = rnascoredf["RNA_DNA_ratio_log2"]
-        sys.stderr.write("INFO: finished collapsing of duplicated RNA variants, %d remain\n" % rnascoredf.shape[0])
-
-        scoredf = scoredf.merge(
-            rnascoredf[["chrom", "pos", "alt", "RNA_score"]], on=["chrom", "pos", "alt"],
-            how="left"
-        )
-
-    # else RNA scoring was not selected
-    else:
-        # add an empty column to the dataframe
-        if args.verbose:
-            sys.stderr.write("INFO: RNA scoring not enabled; adding empty RNA score column to dataframe\n")
-        scoredf["RNA_score"] = np.nan
 
     saveScores(args, scoredf)
     return 0

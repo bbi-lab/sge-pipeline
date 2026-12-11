@@ -124,6 +124,37 @@ class Target:
 
         return samples
     
+
+    def getPatternSampleList(self, countsdir, include_neg=False):
+        '''performs a directory lookup of all pattern counts files matching a 
+        specific target name in a 
+        given counts directory, and returns a dictionary of filenames:
+        (string) day --> [ (string) full_filename1, (string) full_filename2, ... ]
+
+        if include_neg is True, the negative control sample is included; otherwise it is
+        excluded from the list of samples
+
+        '''
+        samples = {}
+        if countsdir.endswith("/"):
+            countsdir = countsdir[:-1]
+        for fullfn in sorted(glob.glob("%s/%s_*.patterns.tsv" % (countsdir, self.targetname))):
+            fn = fullfn.split("/")[-1]
+            parts = fn.split(".")[0].split("_")
+            repl = parts[2]
+            if not include_neg:
+                if repl == 'NC': # throw out the negative control
+                    continue
+            day = parts[3]
+            if day not in samples:
+                samples[day] = []
+            samples[day].append(fullfn)
+        self.patternsamples = samples
+        #days = sorted(samples.keys())
+
+        return samples
+    
+
     
     def getDelSampleList(self, countsdir, include_neg=False):
         '''performs a directory lookup of all del counts files matching a 
